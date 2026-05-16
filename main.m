@@ -25,26 +25,33 @@ config = design_variables_config();
 
 % Ekstraktoi eri muotoihin - käytä purettuja arvoja
 all_params = struct();
-all_params.A = config.static.A;
+all_params.A = config.dynamics.A.min;
 all_params.H = config.static.H;
 all_params.K = config.static.K;
 all_params.F_1 = config.static.F_1;
 all_params.Fg_1 = config.static.Fg_1;
 all_params.Fg_2 = config.static.Fg_2;
-all_params.J = config.static.J;
+all_params.J = all_params.A + all_params.H;
+all_params.g = config.static.g;
+all_params.static = config.static;
+all_params.frame_mass_per_m = config.static.frame_mass_per_m;
+all_params.drawbar_mass_per_m = config.static.drawbar_mass_per_m;
+all_params.dynamics = config.dynamics;
 
 % Dynaamiset parametrit
+all_params.A = config.dynamics.A.min;
 all_params.B = config.dynamics.B.min;
 all_params.G = config.dynamics.G.min;
 
 % Määritä mitä vaihtelee
-varying_names = {'B', 'G'};
-varying_ranges = {[config.dynamics.B.min, config.dynamics.B.max], ...
+varying_names = {'A', 'B', 'G'};
+varying_ranges = {[config.dynamics.A.min, config.dynamics.A.max], ...
+                   [config.dynamics.B.min, config.dynamics.B.max], ...
                    [config.dynamics.G.min, config.dynamics.G.max]};
-varying_n_points = [config.dynamics.B.n_points, config.dynamics.G.n_points];
+varying_n_points = [config.dynamics.A.n_points, config.dynamics.B.n_points, config.dynamics.G.n_points];
 
 % Määritä mitä on kiinteitä
-fixed_names = {'A', 'H', 'K', 'F_1', 'Fg_1', 'Fg_2', 'J'};
+fixed_names = {'H', 'K', 'F_1', 'g', 'frame_mass_per_m', 'drawbar_mass_per_m', 'Fg_1', 'Fg_2', 'J'};
 
 % Näytä konfiguraatio
 fprintf('%s\n', repmat('-', 1, 70));
@@ -152,26 +159,46 @@ fprintf('      ✓ Rajoitteet määritelty\n');
 %% ========== VAIHE 5: Visualisaatio ==========
 fprintf('\n[VAIHE 5] Luodaan visualisaatiot...\n\n');
 
-moo_visualize(engine, objectives, topsis_scores, pareto_indices, 5);
+moo_visualize(engine, objectives, topsis_scores, pareto_indices, ...
+    size(engine.results.flattened_objectives, 1), ...
+    varying_names, varying_ranges, varying_n_points, all_params);
 
 fprintf('      ✓ Kuvaajat luotu\n');
 
 %% ========== VAIHE 6: Exportaa tulokset CSV:ksi ==========
 fprintf('\n[VAIHE 6] Viedään tulokset CSV-tiedostoon\n');
-fprintf('  Järjestys: Ranking → Tavoitteet → Dynaamiset → Staattiset\n\n');
+fprintf('  Järjestys: Ranking/Analyysi → Tavoitteet → M_x → Dynaamiset → Johdetut → Staattiset\n\n');
 
 % Järjestä TOPSIS scoresit parhailta huonoimmille
 [~, ranked_indices] = sort(topsis_scores, 'descend');
 
 n_results = length(ranked_indices);
 n_objectives = size(engine.results.flattened_objectives, 2);
+n_solution_components = size(engine.results.flattened_solutions, 2);
+plot_labels = get_plot_labels();
 
 % Luo CSV-sarakkeiden otsikot
-csv_headers = {'Ranking', 'TOPSIS_Score'};
+csv_headers = {'Ranking', 'Flat_Index', 'Is_Pareto', 'TOPSIS_Score'};
 
 % Tavoitefunktioiden nimet
 for i = 1:n_objectives
-    csv_headers{end+1} = objectives.names{i};
+    % Normalisoi nimi CSV-turvalliseksi (ei pilkkuja erotinmerkkeina)
+    objective_name = objectives.names{i};
+    objective_name = regexprep(objective_name, '\s+', '_');
+    objective_name = regexprep(objective_name, '[^A-Za-z0-9_]', '_');
+    objective_name = regexprep(objective_name, '_+', '_');
+    objective_name = regexprep(objective_name, '^_|_$', '');
+    csv_headers{end+1} = sprintf('objective_%d_%s', i, objective_name);
+end
+
+for i = 1:n_solution_components
+    % Hae voimanimi keskitetysta konfiguraatiosta (get_plot_labels)
+    if isfield(plot_labels, 'force_names') && i <= length(plot_labels.force_names)
+        force_name = regexprep(plot_labels.force_names{i}, '[^A-Za-z0-9_]', '_');
+        csv_headers{end+1} = sprintf('M_x_%d_%s', i, force_name);
+    else
+        csv_headers{end+1} = sprintf('M_x_%d', i);
+    end
 end
 
 % Dynaamiset parametrit
@@ -179,9 +206,15 @@ for i = 1:length(varying_names)
     csv_headers{end+1} = varying_names{i};
 end
 
+% Johdetut kuormat (kenttanimet konfiguraatiosta)
+dynamic_load_fields = {'Fg_1', 'Fg_2'};
+for i = 1:length(dynamic_load_fields)
+    csv_headers{end+1} = ['dynamic_' dynamic_load_fields{i}];
+end
+
 % Staattiset parametrit
 for i = 1:length(fixed_names)
-    csv_headers{end+1} = fixed_names{i};
+    csv_headers{end+1} = ['static_' fixed_names{i}];
 end
 
 % Kerää kaikki tulokset taulukkoon
@@ -190,11 +223,14 @@ data_table = [];
 for rank = 1:n_results
     flat_idx = ranked_indices(rank);
     
-    % Aloita ranking-numerolla ja TOPSIS-pisteen
-    row = [rank, topsis_scores(flat_idx)];
+    % Aloita ranking-metadatalla
+    row = [rank, flat_idx, double(pareto_indices(flat_idx)), topsis_scores(flat_idx)];
     
     % Lisää tavoitefunktioiden arvot
     row = [row, engine.results.flattened_objectives(flat_idx, :)];
+
+    % Lisää ratkaisun M_x-komponentit
+    row = [row, engine.results.flattened_solutions(flat_idx, :)];
     
     % Muunna flat-indeksi multi-indeksiksi (parametriyhdistelmä)
     multi_idx = ind2sub_custom(varying_n_points, flat_idx);
@@ -206,6 +242,12 @@ for rank = 1:n_results
     % Lisää dynaamiset parametrit
     for i = 1:length(varying_names)
         row = [row, params.(varying_names{i})];
+    end
+
+    % Päivitä johdetut kuormat keskitetyn laskentafunktion avulla
+    params = compute_dynamic_loads(params);
+    for i = 1:length(dynamic_load_fields)
+        row = [row, params.(dynamic_load_fields{i})];
     end
     
     % Lisää staattiset parametrit
@@ -245,8 +287,9 @@ fclose(fid);
 fprintf('      ✓ CSV exportattu: %s\n', csv_filename);
 fprintf('      ✓ Rivejä: %d (ranking 1 = paras)\n', size(data_table, 1));
 fprintf('      ✓ Sarakkeita: %d\n', size(data_table, 2));
-fprintf('        - Ranking, TOPSIS_Score, Tavoitteet (%d), Dynaamiset (%d), Staattiset (%d)\n\n', ...
-    n_objectives, length(varying_names), length(fixed_names));
+fprintf(['        - Ranking/Analyysi (4), Tavoitteet (%d), M_x (%d), ' ...
+    'Dynaamiset (%d), Johdetut (2), Staattiset (%d)\n\n'], ...
+    n_objectives, n_solution_components, length(varying_names), length(fixed_names));
 
 %% ========== YHTEENVETO ==========
 fprintf('\n%s\n', repmat('=', 1, 70));
@@ -268,4 +311,7 @@ fprintf('    → ObjectiveFunctions.m\n\n');
 
 
 
-pause;  % Odottaa Enter-painallusta ennen sulkeutumista
+waitfor(gcf);  % Odottaa Enter-painallusta ennen sulkeutumista
+
+% Prevent Octave from closing figures immediately after execution
+pause;
